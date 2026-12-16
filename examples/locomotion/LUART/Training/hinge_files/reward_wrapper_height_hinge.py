@@ -38,7 +38,7 @@ class Go2(LocoEnv):
 
     def _reward_torques(self):
         # Penalize torques
-        return -torch.sum(torch.square(self.torques), dim=1)
+        return torch.sum(torch.square(self.torques), dim=1)
 
     def _reward_dof_vel(self):
         # Penalize dof velocities
