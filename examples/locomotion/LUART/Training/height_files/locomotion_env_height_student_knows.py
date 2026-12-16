@@ -84,6 +84,8 @@ class LocoEnv:
                 enable_collision=True,
                 enable_self_collision=True,
                 enable_joint_limit=True,
+                # per-robot link offsets / inertia (used by _randomize_link_length)
+                batch_links_info=bool(self.env_cfg.get('randomize_link_length', False)),
             ),
             show_viewer=show_viewer,
             show_FPS=False,
@@ -128,7 +130,7 @@ class LocoEnv:
 
         self.robot = self.scene.add_entity(
             gs.morphs.URDF(
-                file=self.env_cfg['urdf_path'],
+                file=self._prepare_limb_urdf(self.env_cfg['urdf_path']),
                 merge_fixed_links=True,  # this helps merge links with fixed joints in between
                 links_to_keep=self.env_cfg['links_to_keep'],  # the feet should not be merged
                 pos=self.base_init_pos.cpu().numpy(),
@@ -953,80 +955,138 @@ class LocoEnv:
                     * (max_scale - min_scale) + min_scale
         self.batched_d_gains[env_ids, :] = kd_scales * self.d_gains[None, :]
 
+    def _prepare_limb_urdf(self, urdf_path):
+        """Make the limb length changeable per robot.
+
+        All robots of a batched scene share one collision shape; only link offsets and
+        inertial properties can differ between them. So, at load time, the collision
+        cylinder of each limb link in 'link_names_to_randomize' is cut into a short piece
+        that stays on the parent (hip) link and the rest, which stays on the limb link.
+        At the nominal length the two pieces are exactly the original cylinder; sliding
+        the limb link (with its foot) along the limb axis in _randomize_link_length then
+        shortens or lengthens the limb. Returns the URDF path to load (the original one
+        when the randomization is off)."""
+        self._limb_info = {}
+        link_names = self.env_cfg.get('link_names_to_randomize', [])
+        if not (self.env_cfg.get('randomize_link_length', False) and link_names):
+            return urdf_path
+        if not os.path.exists(urdf_path):
+            raise FileNotFoundError(f"URDF file not found: {urdf_path}")
+
+        min_scale = min(self.env_cfg['link_length_range'])
+        tree = ET.parse(urdf_path)
+        root = tree.getroot()
+        urdf_dir = os.path.dirname(os.path.abspath(urdf_path))
+        for mesh in root.iter('mesh'):  # the prepared URDF is saved elsewhere: keep mesh paths valid
+            filename = mesh.get('filename')
+            if filename and not os.path.isabs(filename) and '://' not in filename:
+                mesh.set('filename', os.path.normpath(os.path.join(urdf_dir, filename)))
+
+        def vec(element, key='xyz'):
+            if element is None:
+                return np.zeros(3)
+            return np.array([float(v) for v in element.get(key, '0 0 0').split()])
+
+        links = {link.get('name'): link for link in root.findall('link')}
+        joints = root.findall('joint')
+        for link_name in link_names:
+            joint_in = next((j for j in joints if j.find('child').get('link') == link_name), None)
+            joint_out = next((j for j in joints if j.find('parent').get('link') == link_name), None)
+            if link_name not in links or joint_in is None or joint_out is None:
+                raise ValueError(f"Cannot randomize the length of link {link_name}: link, parent joint or foot joint not found")
+            if joint_in.get('type') != 'fixed' or np.any(vec(joint_in.find('origin'), 'rpy') != 0) \
+                    or np.any(vec(joint_out.find('origin'), 'rpy') != 0):
+                raise ValueError(f"Cannot randomize the length of link {link_name}: expected a fixed, unrotated joint")
+            limb = links[link_name]
+            parent = links[joint_in.find('parent').get('link')]
+            foot = links[joint_out.find('child').get('link')]
+            foot_xyz = vec(joint_out.find('origin'))
+            length = float(np.linalg.norm(foot_xyz))      # nominal limb length (hip -> foot centre)
+            axis = foot_xyz / length                      # limb axis in the limb-link frame
+
+            collision = limb.find('collision')
+            cylinder = collision.find('geometry').find('cylinder')
+            col_xyz = vec(collision.find('origin'))
+            col_len = float(cylinder.get('length'))
+            centre = float(np.dot(col_xyz, axis))
+            start, end = centre - col_len / 2, centre + col_len / 2   # cylinder extent along the axis
+            off_axis = col_xyz - centre * axis
+            sphere = foot.find('collision').find('geometry').find('sphere') if foot.find('collision') is not None else None
+            foot_radius = float(sphere.get('radius')) if sphere is not None else float(cylinder.get('radius'))
+            # the piece left on the hip link ends just before the foot of the shortest limb
+            cut = min_scale * length - foot_radius - 0.005
+            if start < cut < end:
+                hip_piece = deepcopy(collision)
+                hip_xyz = vec(joint_in.find('origin')) + off_axis + axis * (start + cut) / 2
+                hip_piece.find('origin').set('xyz', ' '.join(f'{v:.6g}' for v in hip_xyz))
+                hip_piece.find('geometry').find('cylinder').set('length', f'{cut - start:.6g}')
+                parent.append(hip_piece)
+                limb_xyz = off_axis + axis * (cut + end) / 2
+                collision.find('origin').set('xyz', ' '.join(f'{v:.6g}' for v in limb_xyz))
+                cylinder.set('length', f'{end - cut:.6g}')
+
+            inertial_xyz = vec(limb.find('inertial').find('origin'))
+            self._limb_info[link_name] = {
+                'axis': axis,
+                'length': length,
+                'inertial_off_axis': inertial_xyz - float(np.dot(inertial_xyz, axis)) * axis,
+            }
+
+        tmp_dir = "/tmp/genesis_urdfs"
+        os.makedirs(tmp_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(urdf_path))[0]
+        prepared_path = os.path.join(tmp_dir, f"{base_name}_limb_length_{os.getpid()}.urdf")
+        tree.write(prepared_path)
+        return prepared_path
+
     def _randomize_link_length(self, env_ids):
         min_scale, max_scale = self.env_cfg['link_length_range']  # e.g., [0.5, 1.1]
         link_names = self.env_cfg['link_names_to_randomize']  # e.g., ['fl_k', 'rl_k', 'rr_k', 'fr_k']
-        
+
         if not link_names:
             print("Warning: No links specified for randomization:", link_names)
             return
-        
+
+        # A limb cannot change length while the robot stands on it, so every robot draws its
+        # limb length once, when the environments are created, and keeps it afterwards
+        # (num_envs different robot morphologies). Later calls (command resampling) do nothing.
+        if getattr(self, 'link_length_scales', None) is not None:
+            return
+
         # Generate a single scale factor per environment for leg length
-        scale_factors = gs.rand((len(env_ids), 1), dtype=float) * (max_scale - min_scale) + min_scale
-        
-        # Generate COM offset factors per environment (±10% of leg length)
-        com_offset_range = 0.25  # ±10% of leg length (adjustable)
-        com_offsets = gs.rand((len(env_ids), 1), dtype=float) * 2 * com_offset_range - com_offset_range  # [-0.1, 0.1]
-        
-        # Load the base URDF
-        urdf_path = self.env_cfg.get('urdf_path', '/home/tt/Genesis/genesis/assets/urdf/ttt_chassis/urdf/ttt_chassis.urdf')
-        if not os.path.exists(urdf_path):
-            raise FileNotFoundError(f"URDF file not found: {urdf_path}")
-        
-        tree = ET.parse(urdf_path)
-        
-        # Create a directory for environment-specific URDFs
-        tmp_dir = "/tmp/genesis_urdfs"
-        os.makedirs(tmp_dir, exist_ok=True)
-        
-        # Store URDF paths for each environment
-        self._env_urdf_paths = {env_id: None for env_id in env_ids}
-        
-        for env_idx, env_id in enumerate(env_ids):
-            env_tree = deepcopy(tree)
-            env_root = env_tree.getroot()
-            
-            scale = scale_factors[env_idx, 0]  # Single scale for leg length
-            com_offset = com_offsets[env_idx, 0]  # COM offset factor
-            base_length = 0.23  # Base cylinder length (adjust based on ttt_chassis.urdf)
-            scaled_length = base_length * scale  # New leg length
-            com_shift = com_offset * scaled_length  # COM offset in meters (±10% of scaled length)
-            
-            for link_name in link_names:
-                found = False
-                for link in env_root.findall('link'):
-                    if link.get('name') == link_name:
-                        found = True
-                        # print(f"Env {env_id}: Scaling {link_name} by {scale}, COM offset {com_shift}m")
-                        # Modify collision geometry (cylinder length)
-                        for collision in link.findall('collision'):
-                            for geometry in collision.findall('geometry'):
-                                for cylinder in geometry.findall('cylinder'):
-                                    length = float(cylinder.get('length'))  # e.g., 0.23
-                                    new_length = length * scale
-                                    cylinder.set('length', str(new_length))
-                        # Adjust inertial properties
-                        for inertial in link.findall('inertial'):
-                            # Randomize COM position
-                            for origin in inertial.findall('origin'):
-                                xyz = [float(x) for x in origin.get('xyz', '0 0 0').split()]
-                                xyz[2] = scaled_length / 2 + com_shift  # Center at midpoint + offset
-                                origin.set('xyz', f"{xyz[0]} {xyz[1]} {xyz[2]}")
-                            for mass in inertial.findall('mass'):
-                                mass_value = float(mass.get('value'))
-                                mass.set('value', str(mass_value * scale ** 3))
-                            for inertia in inertial.findall('inertia'):
-                                for attr in ['ixx', 'iyy', 'izz']:
-                                    value = float(inertia.get(attr))
-                                    inertia.set(attr, str(value * scale ** 5))
-                        break
-                if not found:
-                    print(f"Warning: Link {link_name} not found in URDF")
-            
-            # Save modified URDF
-            env_urdf_path = os.path.join(tmp_dir, f"ttt_chassis_env{env_id}.urdf")
-            env_tree.write(env_urdf_path)
-            self._env_urdf_paths[env_id] = env_urdf_path
+        scale_factors = gs.rand((self.num_envs, 1), dtype=float) * (max_scale - min_scale) + min_scale
+
+        # Generate COM offset factors per environment (fraction of the scaled leg length, about its midpoint)
+        com_offset_range = 0.25
+        com_offsets = gs.rand((self.num_envs, 1), dtype=float) * 2 * com_offset_range - com_offset_range
+
+        self.link_length_scales = scale_factors.clone()
+        self.link_com_offsets = com_offsets.clone()
+
+        # Write the per-robot limb into the simulation (links_info is per robot: batch_links_info=True)
+        solver = self.rigid_solver
+        links_pos = solver.links_info.pos.to_numpy()                  # (n_links, n_envs, 3)
+        links_inertial_pos = solver.links_info.inertial_pos.to_numpy()
+        links_inertial_mass = solver.links_info.inertial_mass.to_numpy()   # (n_links, n_envs)
+        links_inertial_i = solver.links_info.inertial_i.to_numpy()         # (n_links, n_envs, 3, 3)
+        scale = scale_factors[:, 0].cpu().numpy().astype(links_pos.dtype)
+        com_offset = com_offsets[:, 0].cpu().numpy().astype(links_pos.dtype)
+        for link_name in link_names:
+            info = self._limb_info[link_name]
+            axis = info['axis'].astype(links_pos.dtype)
+            length = info['length']
+            idx = self.robot.get_link(link_name).idx
+            # slide the limb link (cylinder + foot) along its axis: hip-to-foot distance = scale * length
+            links_pos[idx] += ((scale - 1.0) * length)[:, None] * axis[None, :]
+            # COM at the midpoint of the scaled limb, shifted by com_offset * scaled length
+            com_along_axis = (1.0 - scale) * length + scale * length * (0.5 + com_offset)
+            links_inertial_pos[idx] = info['inertial_off_axis'][None, :] + com_along_axis[:, None] * axis[None, :]
+            links_inertial_mass[idx] *= scale ** 3
+            links_inertial_i[idx] *= (scale ** 5)[:, None, None]
+        solver.links_info.pos.from_numpy(links_pos)
+        solver.links_info.inertial_pos.from_numpy(links_inertial_pos)
+        solver.links_info.inertial_mass.from_numpy(links_inertial_mass)
+        solver.links_info.inertial_i.from_numpy(links_inertial_i)
 
     def _draw_debug_vis(self):
         ''' Draws visualizations for dubugging (slows down simulation a lot).
